@@ -56,10 +56,35 @@
     const outputDiv = document.getElementById('text-output');
     const debugDiv = document.getElementById('debug');
 
+    
     let lastHandY = 0;
     let holdUntil = 0; 
     let currentActionText = "인식 대기 중...";
     let currentBorderColor = "#ffffff"; // 기본 테두리 색상도 깔끔한 화이트
+
+    // VARCO Voice TTS 재생 관리 변수
+    let lastSpokenText = "";
+    let lastSpeakTime = 0;
+    let currentAudio = null;
+
+    // 사용자별 얼굴 기준값 보정용 변수
+    let baselineBrowDist = null; // 눈썹 기준 거리
+    let calibrationValues = []; // 보정 데이터 저장소
+    let isCalibrating = true; // 보정 진행 여부 플래그
+    let calibrationStart = Date.now(); // 보정 시작 시간
+
+    const CALIBRATION_TIME = 3000; // 처음 3초동안 평소 표정 측정
+    const ANGRY_RATIO = 0.90; // 기준값보다 10% 이상 줄면 angry
+
+    // 눈 커짐 + 격한 끄덕임 감지용 변수
+    let baselineEyeOpen = null // 평소 눈 크기 기준값
+    let eyeOpenValues = [];
+    let lastNoseY = 0; // 이전 프레임 코 위치
+    let nodPower = 0; // 끄덕임 강도 누적값
+
+    const EYE_WIDE_RATIO = 1.25; // 평소보다 눈이 25% 이상 커지면 눈 커짐
+    const NOD_VELOCITY_LIMIT = 0.012 // 코의 y좌표 변화가 0.012 이상이면 끄덕임으로 판단
+    const NOD_POWER_LIMIT = 0.035 // 누적 끄덕임 강도 기준
 
     // 손가락 펴짐 여부 판별
     function checkOpen(pts) {
@@ -74,6 +99,96 @@
         return count >= 3;
     }
 
+    // -------------------------------
+    // 이모지 제거 함수
+    // -------------------------------
+    // 화면에는 이모지를 보여주지만,
+    // TTS에는 이모지를 제외한 순수 문장만 전달하기 위해 사용
+    function removeEmoji(text) {
+        return text.replace(/[^\p{L}\p{N}\p{P}\p{Z}]/gu, "").trim();
+    }
+
+    // -------------------------------
+    // VARCO Voice TTS 호출 및 재생 함수
+    // -------------------------------
+    // 인식된 문장을 서버로 보내고,
+    // 서버가 VARCO Voice API에서 받아온 음성 데이터를 재생한다.
+    async function speakWithVarco(text) {
+        const now = Date.now();
+
+        // 같은 문장이 짧은 시간 안에 반복해서 재생되는 것을 방지
+        // 카메라 인식 함수는 매 프레임 실행되기 때문에 중복 호출 방지가 필요함
+        if (text === lastSpokenText && now - lastSpeakTime < 3000) {
+            return;
+        }
+
+        // 현재 음성 출력 정보를 저장
+        lastSpokenText = text;
+        lastSpeakTime = now;
+
+        try {
+            // 로컬 서버에 TTS 요청
+            // API Key는 브라우저가 아니라 서버 쪽에서 관리함
+            const response = await fetch("http://localhost:3000/api/tts", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                    text: removeEmoji(text), // 이모지를 제거한 문장만 음성 합성에 사용
+                    voice: "멀더",
+                    speed: 1,
+                    pitch: 1,
+                }),
+            });
+
+            // 서버 또는 VARCO API 호출 실패 처리
+            if (!response.ok) {
+                console.error("TTS 서버 오류:", await response.text());
+                return;
+            }
+
+            // 서버에서 반환한 음성 데이터 수신
+            const data = await response.json();
+
+            // audio 데이터가 없는 경우 예외 처리
+            if (!data.audio) {
+                console.error("TTS 응답에 audio가 없습니다.");
+                return;
+            }
+
+            // base64 형식의 음성 데이터를 브라우저에서 재생 가능한 wav 주소로 변환
+            const audioSrc = "data:audio/wav;base64," + data.audio;
+
+            // 이전 음성이 재생 중이면 중지
+            // 새 문장이 들어왔을 때 음성이 겹치는 것을 방지
+            if (currentAudio) {
+                currentAudio.pause();
+                currentAudio.currentTime = 0;
+            }
+
+            // 새 오디오 객체를 생성하고 음성 재생
+            currentAudio = new Audio(audioSrc);
+            currentAudio.play();
+
+        } catch (error) {
+            // 네트워크 오류 또는 예외 상황 처리
+            console.error("TTS 호출 실패:", error);
+        }
+    }
+
+    // -------------------------------
+    // 인식 결과 반영 함수
+    // -------------------------------
+    // 화면에 출력할 문장과 색상을 바꾸고,
+    // 같은 문장을 VARCO Voice로 음성 출력한다.
+    function setAction(text, color) {
+        currentActionText = text;
+        currentBorderColor = color;
+        holdUntil = Date.now() + 3000;
+        speakWithVarco(text);
+    }
+
     function onResults(res) {
         cElement.width = vElement.videoWidth;
         cElement.height = vElement.videoHeight;
@@ -84,7 +199,11 @@
         let emotion = "happy"; 
         let isNearChin = false;
         let isWaving = false;
+        let isEyesWide = false;
+        let isStrongNod = false;
+
         let browDistText = "0";
+        let eyeOpenText = "0";
 
         // 1. 얼굴 감정 인식 및 화이트 라인 렌더링
         if (res.faceLandmarks) {
@@ -113,11 +232,83 @@
             
             browDistText = avgBrowDist.toFixed(4);
 
-            // [수정 완료] 눈썹 거리가 0.05 아래면 무조건 슬픔(angry)
-            if (avgBrowDist < 0.05) {
-                emotion = "angry"; 
+            // --------------------------------
+            // 눈 커짐 감지
+            // --------------------------------
+            // 왼쪽 눈: 위 159, 아래 145
+            // 오른쪽 눈: 위 386, 아래 374
+            const leftEyeBottom = res.faceLandmarks[145];
+            const rightEyeBottom = res.faceLandmarks[374];
+
+            // 얼굴 크기 차이를 줄이기 위해 양쪽 눈 바깣 거리로 정규화
+            const leftFaceSide = res.faceLandmarks[234];
+            const rightFaceSide = res.faceLandmarks[454];
+            const faceWidth = Math.hypot(
+                rightFaceSide.x - leftFaceSide.x,
+                rightFaceSide.y - leftFaceSide.y
+            );
+
+            const leftEyeOpen = Math.abs(leftEyeBottom.y - leftEyeTop.y);
+            const rightEyeOpen = Math.abs(rightEyeBottom.y - rightEyeTop.y);
+            const avgEyeOpen = ((leftEyeOpen + rightEyeOpen) / 2) / faceWidth;
+
+            eyeOpenText = avgEyeOpen.toFixed(4);
+
+            // --------------------------------
+            // 격한 끄덕임 감지
+            // --------------------------------
+            // 코 끝 위칭를 이요해서 위아래 움직임 감지
+            const nose = res.faceLandmarks[1];
+
+            if (lastNoseY !== 0) {
+                const noseVelocity = Math.abs(nose.y - lastNoseY);
+
+                if (noseVelocity > NOD_VELOCITY_LIMIT) {
+                    nodPower += noseVelocity;
+                } else {
+                    // 움직임이 약해지면 누적값 서서히 감소
+                    nodPower *= 0.85;
+                }
+            }
+
+            lastNoseY = nose.y;
+
+            if (nodPower > NOD_POWER_LIMIT) {
+                isStrongNod = true;
+                nodPower *= 0.6;
+            }
+
+            // 사용자별 기준값 자동 보정
+            if (isCalibrating) {
+                // 처음 3초동안 평소 표정의 눈썹 거리 값을 계속 모음
+                calibrationValues.push(avgBrowDist);
+                eyeOpenValues.push(avgEyeOpen);
+
+                // 3초가 지나면 평균값을 사용자 기준값으로 저장
+                if (now - calibrationStart > CALIBRATION_TIME) {
+                    baselineBrowDist =
+                        calibrationValues.reduce((sum, value) => sum + value, 0) / calibrationValues.length;
+
+                    baselineEyeOpen =
+                        eyeOpenValues.reduce((sum, value) => sum + value, 0) / eyeOpenValues.length;
+
+                    isCalibrating = false;
+                }
+
+                emotion = "calibrating";
             } else {
-                emotion = "happy"; 
+                // 화난 얼굴 판단
+                if (avgBrowDist < baselineBrowDist * ANGRY_RATIO) {
+                        emotion = "angry";
+                } else {
+                    emotion = "happy";
+                }
+
+                // 눈 커짐 판단
+                if (avgEyeOpen > baselineEyeOpen * EYE_WIDE_RATIO) {
+                    isEyesWide = true;
+                }
+
             }
         }
 
@@ -144,22 +335,56 @@
                 if (distToChin < 0.25) isNearChin = true; 
             }
 
-            // 3. 타이머 갱신 (텍스트 출력 색상도 채도를 낮춰서 세련되게 조정)
+            // 3. 타이머 갱신 + TTS 재생
             if (isOpen && isWaving) {
-                currentActionText = (emotion === "happy") ? "알고있지 😊" : "모르겠어 😢";
-                currentBorderColor = (emotion === "happy") ? "#4ade80" : "#f87171"; // 파스텔톤 그린/레드
-                holdUntil = now + 3000;
+                // 손바닥 흔들기 + 눈 커짐 + 격한 끄덕임
+                if (isEyesWide && isStrongNod) {
+                    setAction("아~ 당연히 알지 😎", "#38bdf8");
+                }
+                // 손바닥 흔들기 + 웃는 얼굴
+                else if (emotion === "happy") {
+                    setAction("알고있지 😊", "#4ade80");
+                }
+                // 손바닥 흔들기 + 화난 얼굴
+                else if (emotion === "angry") {
+                    setAction("모르겠어 😢", "#f87171");
+                }
+
             } else if (!isOpen && isNearChin) {
-                currentActionText = (emotion === "happy") ? "맛있다 😋" : "맛없다 🤢";
-                currentBorderColor = (emotion === "happy") ? "#facc15" : "#fb923c"; // 파스텔톤 옐로우/오렌지
-                holdUntil = now + 3000;
+                // 주먹으로 턱 쓸어올림 + 눈 커짐 + 격한 끄덕임
+                if (isEyesWide && isStrongNod) {
+                    setAction("와 개꿀맛 😜", "#f97316");
+                }
+                // 주먹으로 턱 쓸어올림 + 웃는 얼굴
+                else if (emotion === "happy") {
+                    setAction("맛있다 😋", "#facc15");
+                }    
+                // 주먹으로 턱 쓸어올림 + 화난 얼굴
+                else if (emotion === "angry") {
+                    setAction("맛없다 🤢", "#fb923c");
+                }
             }
             
-            debugDiv.innerHTML = `Emotion: ${emotion.toUpperCase()} (BrowDist: ${browDistText}) <br> Hand: ${isOpen ? 'OPEN' : 'FIST'} | Wave: ${isWaving}`;
+            debugDiv.innerHTML = `
+            Emotion: ${emotion.toUpperCase()}
+            (BrowDist: ${browDistText}) <br>
+            Baseline: ${baselineBrowDist ? baselineBrowDist.toFixed(4) : "-"} |
+            AngryLine: ${baselineBrowDist ? (baselineBrowDist * ANGRY_RATIO).toFixed(4) : "-"} <br> 
+            EyeOpen: ${eyeOpenText} |
+            Baseline Eye: ${baselineEyeOpen ? baselineEyeOpen.toFixed(4) : "-"} |
+            EyesWide: ${isEyesWide} <br>
+            Hand: ${isOpen ? 'OPEN' : 'FIST'} | Wave: ${isWaving} |
+            Wave: ${isWaving} |
+            StrongNod: ${isStrongNod}
+            `;
         }
 
         // 4. UI 렌더링
-        if (now < holdUntil) {
+        if (isCalibrating) {
+            outputDiv.innerText = "표정 기준 측정 중...";
+            outputDiv.style.borderColor = "#ffffff";
+            outputDiv.style.color = "white";
+        } else if (now < holdUntil) {
             outputDiv.innerText = currentActionText;
             outputDiv.style.borderColor = currentBorderColor;
             outputDiv.style.color = currentBorderColor;
